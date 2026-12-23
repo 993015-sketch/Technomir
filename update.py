@@ -1,61 +1,67 @@
-import json, html, re, urllib.request, xml.etree.ElementTree as ET
-from pathlib import Path
-from urllib.parse import urlparse
-from email.utils import parsedate_to_datetime
+#!/usr/bin/env python3
+"""Fetch public technology RSS feeds and publish a compact news index."""
+import json, re, time, urllib.request, xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
-ROOT=Path(__file__).resolve().parent
-SITE=ROOT/'site'
-SITE.mkdir(exist_ok=True)
-FEEDS=[('Хабр','https://habr.com/ru/rss/news/?fl=ru'),('3DNews','https://3dnews.ru/news/rss/'),('OpenNET','https://www.opennet.ru/opennews/opennews_all_utf.rss')]
-CATS={'ИИ':['искусственн','нейросет','chatgpt','нейрон',' llm','openai','gemini',' ии ','claude'],
-'Гаджеты':['смартфон','телефон','samsung','iphone','планшет','android','гаджет'],
-'Компьютеры':['процессор','видеокарт','компьютер','windows','linux','ноутбук','amd','intel','nvidia'],
-'Игры':['игр','playstation','xbox','nintendo','steam'],
-'Космос':['космос','спутник','ракет','марс','nasa'],
-'Наука':['наук','учёны','учены','исследован','квант']}
-def category(t):
-    s=' '+t.lower()+' '
-    return next((k for k,words in CATS.items() if any(w in s for w in words)), 'Технологии')
-def clean(s):
-    return ' '.join(html.unescape(re.sub(r'<[^>]+>',' ',s or '')).split())
-def date(s):
-    try:
-        d=parsedate_to_datetime(s)
-        return d.astimezone(timezone.utc).isoformat()
-    except Exception: return datetime.now(timezone.utc).isoformat()
-def esc(s): return html.escape(str(s),quote=True)
-def valid(u):
-    p=urlparse(u)
-    return p.scheme in ('http','https') and bool(p.netloc)
-db=ROOT/'news.json'
-try: items=json.loads(db.read_text(encoding='utf-8'))
-except FileNotFoundError: items=[]
-seen={x['url'] for x in items}
-success=0
-for name,url in FEEDS:
-    try:
-        req=urllib.request.Request(url,headers={'User-Agent':'TechnoMir-RSS/1.0'})
-        with urllib.request.urlopen(req,timeout=25) as r: data=r.read(8_000_000)
-        root=ET.fromstring(data)
-        nodes=root.findall('.//item')
-        if not nodes: raise ValueError('No RSS items')
-        success+=1
-        for n in nodes:
-            title=clean(n.findtext('title'))
-            link=(n.findtext('link') or '').strip()
-            if not title or not valid(link) or link in seen: continue
-            items.append({'title':title,'url':link,'source':name,'category':category(title),'date':date(n.findtext('pubDate') or '')})
-            seen.add(link)
-    except Exception as e: print(name, type(e).__name__, str(e))
-if not success: raise SystemExit('No feeds available; existing site preserved.')
-items.sort(key=lambda x:x['date'],reverse=True)
-items=items[:1000]
-db.write_text(json.dumps(items,ensure_ascii=False,indent=2),encoding='utf-8')
-cards=[]
-for x in items:
-    cards.append('<article class="card" data-cat="'+esc(x['category'])+'"><div class="meta">'+esc(x['category'])+' · '+esc(x['source'])+' · '+esc(x['date'][:10])+'</div><h2><a href="'+esc(x['url'])+'" target="_blank" rel="noopener noreferrer">'+esc(x['title'])+'</a></h2><p>Источник: '+esc(x['source'])+' · <a href="'+esc(x['url'])+'" target="_blank" rel="noopener noreferrer">Читать оригинал ↗</a></p></article>')
-cats=['Все']+list(CATS)+['Технологии']
-buttons=''.join('<button class="filter" data-filter="'+esc(c)+'">'+esc(c)+'</button>' for c in cats)
-page=ROOT.joinpath('template.html').read_text(encoding='utf-8').replace('@@CARDS@@','\n'.join(cards)).replace('@@FILTERS@@',buttons).replace('@@DATE@@',datetime.now(timezone.utc).strftime('%d.%m.%Y %H:%M UTC'))
-(SITE/'index.html').write_text(page,encoding='utf-8')
+FEEDS = [
+    ("The Verge", "https://www.theverge.com/rss/index.xml", "Технологии"),
+    ("Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", "Технологии"),
+    ("NASA", "https://www.nasa.gov/feed/", "Космос"),
+    ("MIT Technology Review", "https://www.technologyreview.com/feed/", "Наука"),
+    ("Android Authority", "https://www.androidauthority.com/feed/", "Смартфоны"),
+    ("TechCrunch", "https://techcrunch.com/feed/", "ИИ"),
+]
+KEYWORDS = {
+    "Смартфоны": ["iphone", "android", "samsung", "google pixel", "smartphone", "phone", "смартфон"],
+    "ИИ": ["ai", "artificial intelligence", "openai", "chatgpt", "model", "нейросет", "искусственн"],
+    "Компьютеры": ["laptop", "pc", "chip", "processor", "windows", "macbook", "компьютер", "процессор"],
+    "Космос": ["nasa", "space", "moon", "mars", "rocket", "космос", "луна", "марс"],
+    "Наука": ["research", "science", "study", "scientist", "исследован", "ученые", "наук"],
+}
+def clean(text):
+    text = re.sub(r"<[^>]+>", " ", text or "")
+    text = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", text)
+    text = re.sub(r"&(?:nbsp|amp|quot|apos|lt|gt);", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+def category(title, summary, default):
+    hay = (title + " " + summary).lower()
+    for cat, words in KEYWORDS.items():
+        if any(w in hay for w in words): return cat
+    return default
+def parse_feed(source, url, default):
+    req = urllib.request.Request(url, headers={"User-Agent":"TechnoMirNewsBot/1.0 (+https://github.com)"})
+    with urllib.request.urlopen(req, timeout=25) as response: raw = response.read()
+    root = ET.fromstring(raw); found=[]
+    for node in root.findall('.//item')[:30]:
+        title=clean(node.findtext('title')); link=clean(node.findtext('link'))
+        desc=clean(node.findtext('description'))
+        pub=clean(node.findtext('pubDate'))
+        if title and link.startswith('http'):
+            found.append({"title":title,"url":link,"summary":desc[:360],"source":source,"category":category(title,desc,default),"date":pub})
+    # Atom feeds
+    ns={'a':'http://www.w3.org/2005/Atom'}
+    for node in root.findall('.//a:entry',ns)[:30]:
+        title=clean(node.findtext('a:title',default='',namespaces=ns)); summary=clean(node.findtext('a:summary',default='',namespaces=ns) or node.findtext('a:content',default='',namespaces=ns))
+        linknode=node.find('a:link',ns); link=linknode.attrib.get('href','') if linknode is not None else ''
+        pub=clean(node.findtext('a:published',default='',namespaces=ns) or node.findtext('a:updated',default='',namespaces=ns))
+        if title and link.startswith('http'):
+            found.append({"title":title,"url":link,"summary":summary[:360],"source":source,"category":category(title,summary,default),"date":pub})
+    return found
+
+def main():
+    all_items=[]
+    for source,url,cat in FEEDS:
+        try:
+            got=parse_feed(source,url,cat); print(f"{source}: {len(got)}")
+            all_items.extend(got)
+        except Exception as exc: print(f"WARN {source}: {exc}")
+        time.sleep(1)
+    unique={}
+    for item in all_items: unique[item['url']]=item
+    items=list(unique.values())
+    items.sort(key=lambda x:x.get('date',''),reverse=True)
+    payload={"updated":datetime.now(timezone.utc).isoformat(),"items":items[:100]}
+    with open('news.json','w',encoding='utf-8') as f: json.dump(payload,f,ensure_ascii=False,indent=2)
+    print(f"Wrote {len(payload['items'])} items")
+if __name__=='__main__': main()
